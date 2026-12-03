@@ -52,6 +52,7 @@
 #define POLL_BATCH      64
 #define CACHELINE       64
 #define DEFAULT_PORT    18555
+#define LAT_BUCKETS     24      /* 2^23 us ≈ 8.4s */
 
 #define LOG(fmt, ...)  fprintf(stderr, "[rqps] " fmt "\n", ##__VA_ARGS__)
 #define DIE(fmt, ...)  do { LOG("FATAL: " fmt, ##__VA_ARGS__); exit(1); } while (0)
@@ -93,6 +94,9 @@ typedef struct {
     int n_cpus;
     bool per_jetty;
     uint32_t verify_cnt;
+    double rate_mops;       /* -R 总速率上限 (M ops/s)，0 = 不限 */
+    uint32_t lat_sample;    /* 每 N 批采样一次时延，2 的幂 */
+    int err_timeout;        /* jfs err_timeout，-1 用默认 */
     /* 传输 */
     urma_transport_mode_t trans_mode;
     bool use_ctp;
@@ -115,6 +119,8 @@ static cfg_t g_cfg = {
     .warmup = 3,
     .interval = 1,
     .verify_cnt = 64,
+    .lat_sample = 64,
+    .err_timeout = -1,
     .trans_mode = URMA_TM_RM,
     .use_ctp = true,
     .priority = -1,
@@ -317,7 +323,7 @@ static void jetty_set_create(jetty_set_t *s, uint32_t n, uint32_t jfs_depth, uin
         jc.jfs_cfg.max_rsge = 1;
         jc.jfs_cfg.max_inline_data = 0;
         jc.jfs_cfg.rnr_retry = URMA_TYPICAL_RNR_RETRY;
-        jc.jfs_cfg.err_timeout = URMA_TYPICAL_ERR_TIMEOUT;
+        jc.jfs_cfg.err_timeout = c->err_timeout >= 0 ? (uint8_t)c->err_timeout : URMA_TYPICAL_ERR_TIMEOUT;
         jc.jfs_cfg.jfc = s->jfc_s[i];
         jc.shared.jfr = s->jfr;
         jc.shared.jfc = s->jfc_r;
@@ -518,13 +524,37 @@ typedef struct {
     int cpu_send;
     int cpu_poll;
     uint64_t rng;
+    uint64_t lat_mask;      /* 采样掩码：seq & lat_mask == 0 的批次采样 */
+    uint64_t ring_mask;
+    uint64_t *t_post;       /* 采样批次的 post 时间 (ns)，按 seq & ring_mask 存放 */
+    uint64_t pace_ns;       /* 限速：两批之间的最小间隔，0 = 不限 */
     /* 发送线程写 */
     _Alignas(CACHELINE) _Atomic uint64_t posted;
     _Atomic int send_done;
     /* poll 线程写 */
     _Alignas(CACHELINE) _Atomic uint64_t completed;
     _Atomic uint64_t errors;
+    /* 时延直方图（poll 线程写，主线程读）：bucket k = [2^k, 2^(k+1)) us */
+    _Alignas(CACHELINE) _Atomic uint64_t lat_hist[LAT_BUCKETS];
+    _Atomic uint64_t lat_max_ns;
 } __attribute__((aligned(CACHELINE))) jctx_t;
+
+static inline uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+}
+
+static inline void lat_record(jctx_t *j, uint64_t ns)
+{
+    uint64_t us = ns / 1000;
+    uint32_t b = us ? (uint32_t)(63 - __builtin_clzll(us)) + 1 : 0;
+    if (b >= LAT_BUCKETS) b = LAT_BUCKETS - 1;
+    atomic_fetch_add_explicit(&j->lat_hist[b], 1, memory_order_relaxed);
+    uint64_t m = atomic_load_explicit(&j->lat_max_ns, memory_order_relaxed);
+    if (ns > m) atomic_store_explicit(&j->lat_max_ns, ns, memory_order_relaxed);
+}
 
 static void *cl_alloc(size_t len)
 {
@@ -594,11 +624,14 @@ static inline int poll_once(jctx_t *j, uint64_t *done, urma_cr_t *cr)
 {
     int n = urma_poll_jfc(j->jfc, POLL_BATCH, cr);
     if (n > 0) {
+        uint64_t base = *done;
         for (int i = 0; i < n; i++) {
             if (unlikely(cr[i].status != URMA_CR_SUCCESS)) {
                 atomic_fetch_add_explicit(&j->errors, 1, memory_order_relaxed);
                 LOG("jetty %u CQE error status=%d local_id=%u", j->idx, (int)cr[i].status, cr[i].local_id);
             }
+            uint64_t seq = base + (uint64_t)i;   /* 顺序完成，第 seq 个 CQE 对应第 seq 批 */
+            if ((seq & j->lat_mask) == 0) lat_record(j, now_ns() - j->t_post[seq & j->ring_mask]);
         }
         *done += (uint64_t)n;
         atomic_store_explicit(&j->completed, *done, memory_order_release);
@@ -616,6 +649,7 @@ static void *send_thread(void *arg)
     bind_cpu(j->cpu_send);
     const uint64_t out = j->outstanding;
     uint64_t posted = 0, comp = 0;
+    uint64_t next_ns = now_ns();
 
     fill_batch(j);
     while (likely(!atomic_load_explicit(&g_stop, memory_order_relaxed))) {
@@ -623,6 +657,12 @@ static void *send_thread(void *arg)
             comp = atomic_load_explicit(&j->completed, memory_order_acquire);
             if (posted - comp >= out) { cpu_relax(); continue; }
         }
+        if (j->pace_ns) {
+            uint64_t t = now_ns();
+            if (t < next_ns) { cpu_relax(); continue; }
+            next_ns = (next_ns + j->pace_ns > t + 10 * j->pace_ns) ? next_ns + j->pace_ns : t + j->pace_ns;
+        }
+        if ((posted & j->lat_mask) == 0) j->t_post[posted & j->ring_mask] = now_ns();
         int r = post_batch(j);
         if (unlikely(r != 0)) {
             if (r > 0) { cpu_relax(); continue; }
@@ -673,10 +713,17 @@ static void *single_thread(void *arg)
     urma_cr_t cr[POLL_BATCH];
     const uint64_t out = j->outstanding;
     uint64_t posted = 0, done = 0;
+    uint64_t next_ns = now_ns();
 
     fill_batch(j);
     while (likely(!atomic_load_explicit(&g_stop, memory_order_relaxed))) {
         while (posted - done < out) {
+            if (j->pace_ns) {
+                uint64_t t = now_ns();
+                if (t < next_ns) break;
+                next_ns = (next_ns + j->pace_ns > t + 10 * j->pace_ns) ? next_ns + j->pace_ns : t + j->pace_ns;
+            }
+            if ((posted & j->lat_mask) == 0) j->t_post[posted & j->ring_mask] = now_ns();
             int r = post_batch(j);
             if (unlikely(r != 0)) {
                 if (r > 0) break;
@@ -847,6 +894,16 @@ static int run_client(cfg_t *c)
         j->rsegs = rsegs;
         j->jetty = js.jetty[i];
         j->jfc = js.jfc_s[i];
+        uint64_t ring = 1;
+        while (ring < (uint64_t)c->outstanding + 1) ring <<= 1;
+        j->ring_mask = ring - 1;
+        j->t_post = cl_alloc(sizeof(uint64_t) * ring);
+        j->lat_mask = c->lat_sample - 1;
+        if (c->rate_mops > 0) {
+            double batches_per_s = c->rate_mops * 1e6 / c->batch / c->jettys;
+            j->pace_ns = (uint64_t)(1e9 / batches_per_s);
+            if (j->pace_ns == 0) j->pace_ns = 1;
+        }
         j->rng = 0x853C49E6748FEA9BULL ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)getpid();
         j->wr = cl_alloc(sizeof(urma_jfs_wr_t) * c->batch);
         j->rsge = cl_alloc(sizeof(urma_sge_t) * c->batch);
@@ -884,6 +941,10 @@ static int run_client(cfg_t *c)
 
     if (verify_data(&jc[0], c, lbuf + lper * c->jettys, ltseg, js.tjetty[0]) != 0) DIE("data verify failed");
 
+    LOG("client: total in-flight READ = %u (jettys %u x outstanding %u x batch %u), rate limit=%s, err_timeout=%d",
+        c->jettys * c->outstanding * c->batch, c->jettys, c->outstanding, c->batch,
+        c->rate_mops > 0 ? "on" : "off", c->err_timeout >= 0 ? c->err_timeout : URMA_TYPICAL_ERR_TIMEOUT);
+    if (c->rate_mops > 0) LOG("client: rate limit %.2f M ops/s total", c->rate_mops);
     LOG("client: jettys=%u batch=%u outstanding=%u (jfs_depth=%u, in-flight WR/jetty=%u) mode=%s "
         "%s+%s priority=%u segs=%u items/seg=%u item_len=%u",
         c->jettys, c->batch, c->outstanding, jfs_depth, c->outstanding * c->batch,
@@ -907,7 +968,9 @@ static int run_client(cfg_t *c)
     uint64_t *jprev = calloc(c->jettys, sizeof(uint64_t));
     bool measuring = (c->warmup == 0);
     if (measuring) t_meas = t_start;
-    printf("%8s %14s %12s %12s %10s\n", "time(s)", "READ ops/s", "batch/s", "BW(GB/s)", "errors");
+    uint64_t prev_hist[LAT_BUCKETS] = {0};
+    printf("%8s %14s %12s %10s %10s %10s %10s %8s\n", "time(s)", "READ ops/s", "batch/s", "BW(GB/s)",
+           "lat_p50", "lat_p99", "lat_max", "errors");
     while (!atomic_load(&g_stop)) {
         usleep(c->interval * 1000000u);
         double t = now_s();
@@ -916,8 +979,30 @@ static int run_client(cfg_t *c)
         for (uint32_t i = 0; i < c->jettys; i++) errs += atomic_load(&jc[i].errors);
         double dt = t - t_prev;
         double bps = (double)(cur - prev) / dt;
-        printf("%8.1f %14.0f %12.0f %12.3f %10lu%s\n", t - t_start, bps * B, bps,
-               bps * B * ack.item_len / 1e9, (unsigned long)errs, measuring ? "" : "  (warmup)");
+        /* 本周期批次完成时延（post -> CQE），直方图分辨率为 2 的幂 us */
+        uint64_t cur_hist[LAT_BUCKETS] = {0}, tot = 0, lmax = 0;
+        for (uint32_t i = 0; i < c->jettys; i++) {
+            for (uint32_t b = 0; b < LAT_BUCKETS; b++)
+                cur_hist[b] += atomic_load_explicit(&jc[i].lat_hist[b], memory_order_relaxed);
+            uint64_t m = atomic_exchange_explicit(&jc[i].lat_max_ns, 0, memory_order_relaxed);
+            if (m > lmax) lmax = m;
+        }
+        uint64_t dh[LAT_BUCKETS];
+        for (uint32_t b = 0; b < LAT_BUCKETS; b++) { dh[b] = cur_hist[b] - prev_hist[b]; tot += dh[b]; prev_hist[b] = cur_hist[b]; }
+        char p50s[16] = "-", p99s[16] = "-", maxs[16] = "-";
+        if (tot) {
+            uint64_t acc = 0; int got50 = 0;
+            for (uint32_t b = 0; b < LAT_BUCKETS; b++) {
+                acc += dh[b];
+                uint64_t hi = 1ULL << b; /* 桶上界 us */
+                if (!got50 && acc * 2 >= tot) { snprintf(p50s, sizeof(p50s), "<%luus", (unsigned long)hi); got50 = 1; }
+                if (acc * 100 >= tot * 99) { snprintf(p99s, sizeof(p99s), "<%luus", (unsigned long)hi); break; }
+            }
+            if (lmax >= 1000000) snprintf(maxs, sizeof(maxs), "%.1fms", lmax / 1e6);
+            else snprintf(maxs, sizeof(maxs), "%luus", (unsigned long)(lmax / 1000));
+        }
+        printf("%8.1f %14.0f %12.0f %10.3f %10s %10s %10s %8lu%s\n", t - t_start, bps * B, bps,
+               bps * B * ack.item_len / 1e9, p50s, p99s, maxs, (unsigned long)errs, measuring ? "" : "  (warmup)");
         if (c->per_jetty) {
             for (uint32_t i = 0; i < c->jettys; i++) {
                 uint64_t v = atomic_load_explicit(&jc[i].completed, memory_order_relaxed);
@@ -962,7 +1047,7 @@ static int run_client(cfg_t *c)
     for (uint32_t s = 0; s < ack.n_segs; s++) (void)urma_unimport_seg(itseg[s]);
     (void)urma_unregister_seg(ltseg);
     munmap(lbuf, llen);
-    for (uint32_t i = 0; i < c->jettys; i++) { free(jc[i].wr); free(jc[i].rsge); free(jc[i].lsge); }
+    for (uint32_t i = 0; i < c->jettys; i++) { free(jc[i].wr); free(jc[i].rsge); free(jc[i].lsge); free(jc[i].t_post); }
     free(jc); free(rsegs); free(itseg); free(segs); free(jprev);
     dev_uninit();
     return 0;
@@ -1030,11 +1115,15 @@ static void usage(const char *p)
         "  -w <sec>          预热 (默认 3)\n"
         "  -i <sec>          打印间隔 (默认 1)\n"
         "  -V <n>            启动前随机抽查 n 个 item 内容 (默认 64，0 关闭)\n"
-        "  -v                打印每个 jetty 的 QPS\n",
-        p, p, DEFAULT_PORT, MAX_SEGS);
+        "  -v                打印每个 jetty 的 QPS\n"
+        "  -R <Mops>         总速率上限 (M ops/s，均分到各 jetty)，用于找稳定上限，默认不限\n"
+        "  --lat-sample <n>  每 n 批采样一次完成时延 (2 的幂，默认 64)\n"
+        "  --err-timeout <n> jfs err_timeout [0,31]，超时 = 4.096us*2^n (默认 %d ≈ %.0fms)\n",
+        p, p, DEFAULT_PORT, MAX_SEGS, URMA_TYPICAL_ERR_TIMEOUT,
+        4.096 * (double)(1u << URMA_TYPICAL_ERR_TIMEOUT) / 1000.0);
 }
 
-enum { OPT_RTP = 1000, OPT_TOKEN, OPT_HUGE, OPT_NOFILL };
+enum { OPT_RTP = 1000, OPT_TOKEN, OPT_HUGE, OPT_NOFILL, OPT_LATS, OPT_ERRTO };
 
 static void parse_args(int argc, char **argv, cfg_t *c)
 {
@@ -1043,12 +1132,14 @@ static void parse_args(int argc, char **argv, cfg_t *c)
         {"token-plain", no_argument, 0, OPT_TOKEN},
         {"hugepage", no_argument, 0, OPT_HUGE},
         {"no-fill", no_argument, 0, OPT_NOFILL},
+        {"lat-sample", required_argument, 0, OPT_LATS},
+        {"err-timeout", required_argument, 0, OPT_ERRTO},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0},
     };
     int o;
     bool role = false;
-    while ((o = getopt_long(argc, argv, "sc:p:d:e:m:P:n:S:L:j:b:o:T:C:D:w:i:V:vh", lo, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "sc:p:d:e:m:P:n:S:L:j:b:o:T:C:D:w:i:V:R:vh", lo, NULL)) != -1) {
         switch (o) {
             case 's': c->is_server = true; role = true; break;
             case 'c': c->is_server = false; role = true; snprintf(c->server_ip, sizeof(c->server_ip), "%s", optarg); break;
@@ -1078,6 +1169,9 @@ static void parse_args(int argc, char **argv, cfg_t *c)
             case OPT_TOKEN: c->token_plain = true; break;
             case OPT_HUGE: c->hugepage = true; break;
             case OPT_NOFILL: c->no_fill = true; break;
+            case 'R': c->rate_mops = atof(optarg); break;
+            case OPT_LATS: c->lat_sample = (uint32_t)atoi(optarg); break;
+            case OPT_ERRTO: c->err_timeout = atoi(optarg); break;
             case 'h':
             default: usage(argv[0]); exit(o == 'h' ? 0 : 1);
         }
@@ -1091,6 +1185,8 @@ static void parse_args(int argc, char **argv, cfg_t *c)
     if (c->batch == 0 || c->batch > MAX_BATCH) DIE("-b must be 1..%u", MAX_BATCH);
     if (c->outstanding == 0) DIE("-o must > 0");
     if (c->interval == 0) c->interval = 1;
+    if (c->lat_sample == 0 || (c->lat_sample & (c->lat_sample - 1))) DIE("--lat-sample must be power of 2");
+    if (c->err_timeout > 31) DIE("--err-timeout must be 0..31");
 }
 
 static void on_sig(int s)
